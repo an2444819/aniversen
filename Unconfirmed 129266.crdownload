@@ -1,0 +1,193 @@
+import requests
+import time
+from flask import Flask
+from flask_sqlalchemy import SQLAlchemy
+
+# Create Flask app instance
+app = Flask(__name__)
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///anime_recommender.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
+db = SQLAlchemy(app)
+
+class Anime(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    mal_id = db.Column(db.Integer, unique=True)
+    title = db.Column(db.String(255), nullable=False)
+    synopsis = db.Column(db.Text)
+    genres = db.Column(db.String(255))
+    episodes = db.Column(db.Integer)
+    score = db.Column(db.Float)
+    members = db.Column(db.Integer)
+    image_url = db.Column(db.String(500))
+    year = db.Column(db.Integer)
+    studio = db.Column(db.String(255))
+
+def fetch_anime_from_jikan(page=1, retries=3):
+    """Fetch anime data from Jikan API with retry logic"""
+    url = f"https://api.jikan.moe/v4/anime?page={page}&limit=25&order_by=members&sort=desc"
+
+    for attempt in range(retries):
+        try:
+            print(f"   🌐 Page {page} fetching... (attempt {attempt+1})")
+            response = requests.get(url, timeout=15)
+
+            if response.status_code == 200:
+                data = response.json()
+                anime_list = data.get('data', [])
+                print(f"   ✅ {len(anime_list)} anime found on page {page} pe")
+                return anime_list
+
+            elif response.status_code == 429:
+                wait = 10 + (attempt * 5)
+                print(f"   ⚠️  Rate limit! {wait} seconds waiting...")
+                time.sleep(wait)
+                continue
+
+            else:
+                print(f"   ❌ Error {response.status_code} - page {page}")
+                return []
+
+        except requests.exceptions.Timeout:
+            print(f"   ⏱️  Timeout! Retrying {attempt+1}/{retries}...")
+            time.sleep(3)
+        except requests.exceptions.ConnectionError:
+            print(f"   ❌ No internet connection!")
+            return []
+        except Exception as e:
+            print(f"   ❌ Error: {e}")
+            time.sleep(2)
+
+    return []
+
+def populate_database(num_pages=40):
+    """1000 anime fetch karo (40 pages x 25 = 1000)"""
+    with app.app_context():
+        db.create_all()
+        print("✅ Database tables ready!")
+        print(f"🎯 Target: {num_pages * 25} anime ({num_pages} pages)")
+        print("=" * 55)
+
+        added = 0
+        skipped = 0
+        failed_pages = []
+
+        for page in range(1, num_pages + 1):
+            print(f"\n📥 Page {page}/{num_pages} fetching...")
+
+            anime_list = fetch_anime_from_jikan(page)
+
+            if not anime_list:
+                print(f"   ⚠️  Page {page} skipped - no data found")
+                failed_pages.append(page)
+                time.sleep(2)
+                continue
+
+            for anime_data in anime_list:
+                try:
+                    existing = Anime.query.filter_by(mal_id=anime_data['mal_id']).first()
+
+                    if not existing:
+                        genres = ','.join([g['name'] for g in anime_data.get('genres', [])])
+                        studios = anime_data.get('studios', [])
+                        studio = studios[0]['name'] if studios else None
+
+                        # Image URL safely get karo
+                        images = anime_data.get('images', {})
+                        jpg = images.get('jpg', {})
+                        image_url = jpg.get('large_image_url') or jpg.get('image_url', '')
+
+                        # Year - direct se lo, fallback aired date se
+                        year = anime_data.get('year')
+                        if not year:
+                            aired = anime_data.get('aired', {})
+                            prop = aired.get('prop', {})
+                            year = prop.get('from', {}).get('year')
+
+                        # Episodes - 0 ki jagah None rakho
+                        episodes = anime_data.get('episodes') or None
+
+                        anime = Anime(
+                            mal_id=anime_data['mal_id'],
+                            title=anime_data.get('title_english') or anime_data.get('title', 'Unknown'),
+                            synopsis=anime_data.get('synopsis', ''),
+                            genres=genres,
+                            episodes=episodes,
+                            score=anime_data.get('score') or 0.0,
+                            members=anime_data.get('members') or 0,
+                            image_url=image_url,
+                            year=year,
+                            studio=studio
+                        )
+
+                        db.session.add(anime)
+                        added += 1
+                        print(f"   ✅ [{added}] {anime.title}")
+                    else:
+                        # Update missing fields in existing anime
+                        updated_fields = []
+
+                        if not existing.studio:
+                            studios = anime_data.get('studios', [])
+                            if studios:
+                                existing.studio = studios[0]['name']
+                                updated_fields.append('studio')
+
+                        if not existing.year:
+                            year = anime_data.get('year')
+                            if not year:
+                                aired = anime_data.get('aired', {})
+                                prop = aired.get('prop', {})
+                                year = prop.get('from', {}).get('year')
+                            if year:
+                                existing.year = year
+                                updated_fields.append('year')
+
+                        if not existing.episodes:
+                            eps = anime_data.get('episodes')
+                            if eps:
+                                existing.episodes = eps
+                                updated_fields.append('episodes')
+
+                        if updated_fields:
+                            print(f"   🔄 Updated {existing.title}: {', '.join(updated_fields)}")
+                        else:
+                            skipped += 1
+                            print(f"   ⏭️  Skip: {existing.title}")
+
+                except Exception as e:
+                    print(f"   ❌ Anime save error: {e}")
+                    continue
+
+            db.session.commit()
+
+            # Progress report
+            total_now = Anime.query.count()
+            print(f"\n   📊 Progress: {total_now} anime database mein")
+            print(f"   ➕ Added this session: {added} | Skip: {skipped}")
+
+            # Har 5 pages pe thoda zyada wait (rate limit avoid)
+            if page % 5 == 0:
+                print(f"\n   ⏸️  5 pages done! Resting 3 seconds...")
+                time.sleep(3)
+            else:
+                time.sleep(1.5)
+
+        # Final report
+        total = Anime.query.count()
+        print(f"\n{'=' * 55}")
+        print(f"🎉 COMPLETE!")
+        print(f"✅ Total anime in database: {total}")
+        print(f"➕ Newly added: {added}")
+        print(f"⏭️  Skipped (already exists): {skipped}")
+        if failed_pages:
+            print(f"❌ Failed pages: {failed_pages}")
+        print(f"{'=' * 55}\n")
+
+if __name__ == '__main__':
+    print("🚀 AniVerse Database Populate Tool")
+    print("=" * 55)
+    print("Fetching 1000 anime will take ~10-15 minutes")
+    print("Due to Jikan API rate limits, this takes some time")
+    print("=" * 55 + "\n")
+    populate_database(num_pages=40)  # 40 x 25 = 1000 anime
